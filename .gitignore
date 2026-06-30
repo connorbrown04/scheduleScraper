@@ -1,0 +1,4 @@
+*.pickle
+credentials.json
+.env
+settings.json

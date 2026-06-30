@@ -1,0 +1,8 @@
+{
+  "timezone": "America/New_York",
+
+  "available_shifts": {
+    "enabled": true,
+    "store_ids": []
+  }
+}
