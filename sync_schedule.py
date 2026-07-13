@@ -19,6 +19,7 @@ import json
 import os
 import re
 import sys
+import requests
 from datetime import datetime, date, timedelta
 from zoneinfo import ZoneInfo
 
@@ -76,7 +77,7 @@ def load_settings() -> dict:
 
 # ── Google Calendar auth ──────────────────────────────────────────────────────
 
-def get_google_service():
+def get_google_service(allow_interactive: bool = True):
     creds = None
     if os.path.exists(TOKEN_FILE):
         with open(TOKEN_FILE, "rb") as f:
@@ -84,16 +85,49 @@ def get_google_service():
 
     if not creds or not creds.valid:
         if creds and creds.expired and creds.refresh_token:
-            creds.refresh(Request())
+            try:
+                creds.refresh(Request())
+            except Exception as e:
+                # Refresh token itself is dead (revoked, 6mo+ inactivity,
+                # security event, or — if the OAuth consent screen is still
+                # in "Testing" mode in Google Cloud Console — simply 7 days
+                # old). No amount of retrying fixes this; only a fresh
+                # interactive consent will.
+                print(f"Stored token could not be refreshed ({e.__class__.__name__}: {e}).")
+                os.remove(TOKEN_FILE)
+                creds = None
         else:
-            if not os.path.exists(CREDS_FILE):
-                print(f"ERROR: {CREDS_FILE} not found.")
-                print("Download it from Google Cloud Console → APIs & Services → Credentials.")
-                sys.exit(1)
-            flow = InstalledAppFlow.from_client_secrets_file(CREDS_FILE, SCOPES)
-            creds = flow.run_local_server(port=0)
-        with open(TOKEN_FILE, "wb") as f:
-            pickle.dump(creds, f)
+            # Invalid creds with no usable refresh_token (e.g. an old token
+            # saved without offline access, or scopes changed). Don't try to
+            # limp along on it — force a clean re-auth.
+            creds = None
+
+    if creds is None:
+        if not allow_interactive:
+            print("=" * 60)
+            print("ERROR: Google Calendar auth needs to be redone, but this")
+            print("run is unattended (--no-interactive) so I can't open a")
+            print("browser for you to approve it.")
+            print()
+            print("Run this once manually to fix it:")
+            print("    python sync_schedule.py --reauth")
+            print()
+            print("If this keeps happening every ~7 days, your OAuth consent")
+            print("screen in Google Cloud Console is probably still in")
+            print("'Testing' mode — publish it to Production so refresh")
+            print("tokens stop expiring on a timer. See README.")
+            print("=" * 60)
+            sys.exit(2)
+
+        if not os.path.exists(CREDS_FILE):
+            print(f"ERROR: {CREDS_FILE} not found.")
+            print("Download it from Google Cloud Console → APIs & Services → Credentials.")
+            sys.exit(1)
+        flow = InstalledAppFlow.from_client_secrets_file(CREDS_FILE, SCOPES)
+        creds = flow.run_local_server(port=0)
+
+    with open(TOKEN_FILE, "wb") as f:
+        pickle.dump(creds, f)
 
     return build("calendar", "v3", credentials=creds)
 
@@ -174,7 +208,7 @@ def get_schedule_frame(page):
     return non_main[0] if non_main else None
 
 
-def login_and_navigate(page):
+def login_and_navigate(page, ntfy_URL = None):
     """Handle login + 2FA and wait for the schedule iframe to appear."""
     print("Navigating to portal…")
     page.goto(PORTAL_URL, wait_until="networkidle", timeout=60_000)
@@ -197,6 +231,8 @@ def login_and_navigate(page):
     try:
         page.wait_for_selector(symbol_sel, timeout=10_000)
         symbol = page.inner_text(symbol_sel).strip()
+        if ntfy_URL:
+            send_notification(f"-> {symbol} <-", ntfy_URL, title="Starbucks 2FA Symbol", priority="urgent")
         print("\n" + "=" * 50)
         print(f"2FA: The symbol on screen is:  {symbol}")
         print("Open the push notification on your phone and enter this symbol.")
@@ -216,6 +252,16 @@ def login_and_navigate(page):
     page.wait_for_timeout(3_000)
     return True
 
+def send_notification(message, ntfy_URL, title=None, priority=None):
+    headers = {}
+    if title:
+        headers["Title"] = title
+    if priority:
+        headers["Priority"] = priority # e.g. "urgent", "high", "default", "low"
+
+    response = requests.post(ntfy_URL, data=message.encode("utf-8"), headers=headers)
+    response.raise_for_status()
+    print(f"Sent: {message} (status {response.status_code})")
 
 # ── My schedule scraper ───────────────────────────────────────────────────────
 
@@ -628,26 +674,39 @@ def main():
     parser = argparse.ArgumentParser(description="Sync Starbucks schedule to Google Calendar")
     parser.add_argument("--headed",      action="store_true", help="Show browser window (debug mode)")
     parser.add_argument("--shifts-only", action="store_true", help="Only print available shifts, skip calendar sync")
+    parser.add_argument("--reauth",      action="store_true", help="Force a fresh interactive Google login (run this manually, not from cron)")
+    parser.add_argument("--no-interactive", action="store_true", help="Never open a browser for Google auth; fail fast instead (use this in cron/Task Scheduler)")
     args = parser.parse_args()
 
     if not EMPLOYEE_ID:
         print("ERROR: Set STARBUCKS_EMPLOYEE_ID in your .env file.")
         sys.exit(1)
 
+    if args.reauth and os.path.exists(TOKEN_FILE):
+        os.remove(TOKEN_FILE)
+
     settings  = load_settings()
     local_tz  = ZoneInfo(settings.get("timezone", "America/New_York"))
     avail_cfg = settings.get("available_shifts", {})
     show_avail = avail_cfg.get("enabled", False)
     store_ids  = avail_cfg.get("store_ids", [])
+    ntfy_URL = settings.get("ntfy_URL", None)
 
     print("=== Starbucks Schedule Sync ===\n")
+
+    # Check/refresh Google auth FIRST, before touching Playwright at all.
+    # No point spending 2FA-approval time on the portal if calendar auth is
+    # about to fail with no way to recover unattended.
+    service = None
+    if not args.shifts_only:
+        service = get_google_service(allow_interactive=not args.no_interactive)
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=not args.headed)
         ctx     = browser.new_context()
         page    = ctx.new_page()
 
-        if not login_and_navigate(page):
+        if not login_and_navigate(page, ntfy_URL):
             browser.close()
             sys.exit(1)
 
@@ -666,7 +725,6 @@ def main():
             print("No shifts found. Check credentials or run with --headed to debug.")
             sys.exit(0)
         print("\nSyncing to Google Calendar…")
-        service = get_google_service()
         sync_to_calendar(service, my_shifts, local_tz)
 
 
